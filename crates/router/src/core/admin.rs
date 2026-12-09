@@ -1623,6 +1623,18 @@ impl ConnectorMetadata<'_> {
     }
 }
 
+/// Rejects an invalid `metadata.scheduled_maintenance` window on connector create and update.
+#[cfg(feature = "v1")]
+fn validate_scheduled_maintenance_metadata(
+    metadata: Option<&pii::SecretSerdeValue>,
+) -> RouterResult<()> {
+    crate::core::payments::routing::maintenance::validate_scheduled_maintenance_metadata(metadata)
+        .map_err(|error| errors::ApiErrorResponse::InvalidRequestData {
+            message: error.message().to_string(),
+        })?;
+    Ok(())
+}
+
 struct PMAuthConfigValidation<'a> {
     connector_type: &'a api_enums::ConnectorType,
     pm_auth_config: &'a Option<pii::SecretSerdeValue>,
@@ -2825,6 +2837,9 @@ pub async fn create_connector(
     connector_metadata.validate_apple_pay_certificates_in_mca_metadata()?;
 
     #[cfg(feature = "v1")]
+    validate_scheduled_maintenance_metadata(req.metadata.as_ref())?;
+
+    #[cfg(feature = "v1")]
     helpers::validate_business_details(
         req.business_country,
         req.business_label.as_ref(),
@@ -3107,6 +3122,8 @@ pub async fn update_connector(
             .validate()
             .map_err(|message| errors::ApiErrorResponse::InvalidRequestData { message })?;
     }
+    #[cfg(feature = "v1")]
+    validate_scheduled_maintenance_metadata(req.metadata.as_ref())?;
     let db = state.store.as_ref();
     let key_manager_state = &(&state).into();
     let key_store_master_key = db.get_master_key().to_vec().into();

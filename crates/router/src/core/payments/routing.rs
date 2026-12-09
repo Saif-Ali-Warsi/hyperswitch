@@ -1,4 +1,6 @@
 use hyperswitch_domain_models::mandates;
+#[cfg(feature = "v1")]
+pub mod maintenance;
 #[cfg(all(test, feature = "v1"))]
 mod tests;
 mod transformers;
@@ -2833,6 +2835,15 @@ pub(super) async fn get_eligibility_fallback_config(
         })
 }
 
+/// Eligibility result that keeps the routed survivors apart from the appended profile defaults.
+#[derive(Debug, Clone)]
+pub struct EligibilityOutcome {
+    pub connectors: Vec<routing_types::RoutableConnectorChoice>,
+    /// Number of leading entries in `connectors` that are routed candidates which passed
+    /// eligibility. Every later entry was appended from the profile default order.
+    pub route_survivor_count: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn perform_eligibility_analysis_with_fallback(
     state: &SessionState,
@@ -2845,6 +2856,31 @@ pub async fn perform_eligibility_analysis_with_fallback(
         &std::collections::HashSet<common_utils::id_type::MerchantConnectorAccountId>,
     >,
 ) -> RoutingResult<Vec<routing_types::RoutableConnectorChoice>> {
+    perform_eligibility_analysis_with_fallback_outcome(
+        state,
+        key_store,
+        chosen,
+        transaction_data,
+        eligible_connectors,
+        business_profile,
+        fetched_mca_ids,
+    )
+    .await
+    .map(|outcome| outcome.connectors)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn perform_eligibility_analysis_with_fallback_outcome(
+    state: &SessionState,
+    key_store: &domain::MerchantKeyStore,
+    chosen: Vec<routing_types::RoutableConnectorChoice>,
+    transaction_data: &routing::TransactionData<'_>,
+    eligible_connectors: Option<Vec<api_enums::RoutableConnectors>>,
+    business_profile: &domain::Profile,
+    fetched_mca_ids: Option<
+        &std::collections::HashSet<common_utils::id_type::MerchantConnectorAccountId>,
+    >,
+) -> RoutingResult<EligibilityOutcome> {
     logger::debug!("euclid_routing: performing eligibility");
 
     #[cfg(feature = "v1")]
@@ -2888,7 +2924,10 @@ pub async fn perform_eligibility_analysis_with_fallback(
                         "euclid_routing: failed to fetch active merchant connector accounts; \
                          degrading to fallback config without MCA eligibility checks"
                     );
-                    return fallback;
+                    return fallback.map(|connectors| EligibilityOutcome {
+                        connectors,
+                        route_survivor_count: 0,
+                    });
                 }
             };
 
@@ -2896,7 +2935,7 @@ pub async fn perform_eligibility_analysis_with_fallback(
         }
     };
 
-    let mut final_selection = perform_eligibility_analysis(
+    let route_survivors = perform_eligibility_analysis(
         state,
         key_store,
         chosen,
@@ -2916,21 +2955,35 @@ pub async fn perform_eligibility_analysis_with_fallback(
     )
     .await;
 
-    final_selection.append(
-        &mut fallback_selection
-            .unwrap_or_default()
-            .iter()
-            .filter(|&routable_connector_choice| {
-                !final_selection.contains(routable_connector_choice)
-            })
-            .cloned()
-            .collect::<Vec<_>>(),
+    let outcome = merge_route_survivors_with_default_tail(
+        route_survivors,
+        fallback_selection.unwrap_or_default(),
     );
 
-    let final_selected_connectors = routing::format_connectors_for_logging(&final_selection);
+    let final_selected_connectors = routing::format_connectors_for_logging(&outcome.connectors);
     logger::debug!(final_selected_connectors_for_routing=?final_selected_connectors, "euclid_routing: List of final selected connectors for routing");
 
-    Ok(final_selection)
+    Ok(outcome)
+}
+
+/// Keeps the route survivors first, in order, then appends the eligible profile defaults that
+/// are not already among them.
+fn merge_route_survivors_with_default_tail(
+    route_survivors: Vec<routing_types::RoutableConnectorChoice>,
+    default_tail: Vec<routing_types::RoutableConnectorChoice>,
+) -> EligibilityOutcome {
+    let route_survivor_count = route_survivors.len();
+    let appended = default_tail
+        .into_iter()
+        .filter(|choice| !route_survivors.contains(choice))
+        .collect::<Vec<_>>();
+    let mut connectors = route_survivors;
+    connectors.extend(appended);
+
+    EligibilityOutcome {
+        connectors,
+        route_survivor_count,
+    }
 }
 
 #[cfg(feature = "v2")]

@@ -86,6 +86,11 @@ use redis_interface::errors::RedisError;
 use router_env::{instrument, tracing};
 #[cfg(feature = "olap")]
 use router_types::transformers::ForeignFrom;
+#[cfg(feature = "v1")]
+use routing::maintenance::{
+    ConnectorChoiceKind, DirectFallbackContext, FinalListSource, MaintenanceInputs,
+    MaintenanceScope, StoredRouting,
+};
 use routing::{RoutingStage, StraightThroughRoutingInput, StraightThroughRoutingStage};
 use rustc_hash::FxHashMap;
 use scheduler::utils as pt_utils;
@@ -12202,13 +12207,104 @@ where
             }
         }
         Err(_) => {
-            let fallback_routing_data =
-                core_routing::convert_fallback_to_connector_routing_data(state, &fallback_config)?;
+            // Defensive: the v1 `make_dsl_input` cannot fail today. If it ever does, a fresh
+            // default-route payment still gets the allowlist and maintenance filter.
+            let will_call_connector =
+                should_call_connector(operation, payment_data, call_connector_action);
+            let context =
+                direct_fallback_context(&connector_choice, payment_data, will_call_connector);
+            let active_accounts = if context.scope() == MaintenanceScope::Applies {
+                routing::get_active_merchant_connector_accounts(
+                    state,
+                    processor.get_key_store(),
+                    business_profile.get_id(),
+                )
+                .await
+                .inspect_err(|error| {
+                    logger::error!(
+                        error = ?error,
+                        "euclid: failed to fetch active merchant connector accounts for direct fallback"
+                    );
+                })
+                .ok()
+            } else {
+                None
+            };
+            let fallback_transaction = TransactionData::Payment(transaction_data.clone());
+            let load_inputs = || {
+                MaintenanceInputs::load(
+                    state,
+                    &fallback_transaction,
+                    eligible_connectors,
+                    active_accounts.as_ref(),
+                )
+            };
+            let maintenance_decision =
+                routing::maintenance::apply_direct_fallback(&context, fallback_config, load_inputs);
+            maintenance_decision.log(
+                business_profile.get_id(),
+                &payment_data.get_payment_attempt().payment_id,
+            );
+            // IR_39 when the scope applies and nothing remains; no connector call is planned.
+            let fallback_connectors = maintenance_decision.into_connectors()?;
+
+            let fallback_routing_data = core_routing::convert_fallback_to_connector_routing_data(
+                state,
+                &fallback_connectors,
+            )?;
 
             Some(ConnectorCallType::Retryable(fallback_routing_data))
         }
     };
     Ok((connector, wallet_session_override))
+}
+
+/// Reads what the direct fallback's maintenance scope check needs from the attempt.
+#[cfg(feature = "v1")]
+fn direct_fallback_context<F, D>(
+    connector_choice: &api::ConnectorChoice,
+    payment_data: &D,
+    will_call_connector: bool,
+) -> DirectFallbackContext
+where
+    F: Send + Clone,
+    D: OperationSessionGetters<F>,
+{
+    let payment_attempt = payment_data.get_payment_attempt();
+    let stored_routing_info = payment_attempt
+        .straight_through_algorithm
+        .clone()
+        .map(|value| value.parse_value::<storage::PaymentRoutingInfo>("PaymentRoutingInfo"))
+        .transpose();
+    let stored_routing = match stored_routing_info {
+        Ok(routing_info) => {
+            let has_straight_through_algorithm = routing_info
+                .as_ref()
+                .is_some_and(|routing_info| routing_info.algorithm.is_some());
+            let has_pre_routing_result = routing_info
+                .as_ref()
+                .and_then(|routing_info| routing_info.pre_routing_results.as_ref())
+                .zip(payment_attempt.payment_method_type)
+                .is_some_and(|(results, method_type)| results.contains_key(&method_type));
+            StoredRouting::Readable {
+                has_straight_through_algorithm,
+                has_pre_routing_result,
+            }
+        }
+        Err(_) => StoredRouting::Unreadable,
+    };
+
+    DirectFallbackContext {
+        connector_choice: match connector_choice {
+            api::ConnectorChoice::Decide => ConnectorChoiceKind::Decide,
+            api::ConnectorChoice::StraightThrough(_) => ConnectorChoiceKind::StraightThrough,
+            api::ConnectorChoice::SessionMultiple(_) => ConnectorChoiceKind::SessionMultiple,
+        },
+        will_call_connector,
+        attempt_has_connector: payment_attempt.connector.is_some(),
+        has_mandate_connector: payment_data.get_mandate_connector().is_some(),
+        stored_routing,
+    }
 }
 
 async fn get_eligible_connector_for_proxy<T: core_routing::GetRoutableConnectorsForChoice, F, D>(
@@ -12871,19 +12967,23 @@ where
         .as_ref()
         .map(|(_, _, requires_eligibility)| *requires_eligibility)
         .unwrap_or(true);
-    let active_mca_ids = if needs_mca_eligibility {
+    // The accounts are kept (not only their ids) so maintenance windows can be read from
+    // their metadata without another fetch.
+    let active_merchant_connector_accounts = if needs_mca_eligibility {
         Some(
             routing::get_active_merchant_connector_accounts(
                 &state,
                 processor.get_key_store(),
                 business_profile.get_id(),
             )
-            .await
-            .map(|accounts| accounts.get_ids()),
+            .await,
         )
     } else {
         None
     };
+    let active_mca_ids = active_merchant_connector_accounts
+        .as_ref()
+        .map(|accounts| accounts.as_ref().map(|accounts| accounts.get_ids()));
 
     let routing_outcome = if has_straight_through_routing {
         straight_through_outcome
@@ -12918,12 +13018,14 @@ where
 
     let (connectors, routing_approach, requires_eligibility) =
         routing_outcome.unwrap_or(fallback_outcome);
+    let routed_by_default_order =
+        routing_approach == common_enums::RoutingApproach::DefaultFallback;
 
-    let final_connectors = match active_mca_ids {
+    let (final_connectors, final_list_source) = match active_mca_ids {
         Some(ids_result) if requires_eligibility => {
             let eligibility_result = match ids_result {
                 Ok(ids) => {
-                    routing::perform_eligibility_analysis_with_fallback(
+                    routing::perform_eligibility_analysis_with_fallback_outcome(
                         &state,
                         processor.get_key_store(),
                         connectors.clone(),
@@ -12933,6 +13035,13 @@ where
                         Some(&ids),
                     )
                     .await
+                    .map(|outcome| {
+                        let source = FinalListSource::from_eligibility(
+                            routed_by_default_order,
+                            outcome.route_survivor_count,
+                        );
+                        (outcome.connectors, source)
+                    })
                 }
                 Err(error) => {
                     let fallback = routing::get_eligibility_fallback_config(
@@ -12949,7 +13058,8 @@ where
                         fallback_connectors = ?fallback.as_ref().ok().map(|connectors| core_routing::format_connectors_for_logging(connectors)),
                         "euclid_routing: failed to fetch active merchant connector accounts; degrading to fallback config"
                     );
-                    fallback
+                    let source = FinalListSource::AccountsUnavailableFallback;
+                    fallback.map(|connectors| (connectors, source))
                 }
             };
             eligibility_result
@@ -12962,10 +13072,34 @@ where
                         "euclid: eligibility analysis failed, using fallback connectors"
                     );
                 })
-                .unwrap_or_else(|_| fallback_config.clone())
+                .unwrap_or_else(|_| (fallback_config.clone(), FinalListSource::EligibilityFallback))
         }
-        _ => connectors,
+        _ => (connectors, FinalListSource::WithoutEligibility),
     };
+
+    // Past the pre-determined and pre-routing early returns, so the payment is fresh.
+    let load_inputs = || {
+        MaintenanceInputs::load(
+            &state,
+            &txn,
+            eligible_connectors,
+            active_merchant_connector_accounts
+                .as_ref()
+                .and_then(|accounts| accounts.as_ref().ok()),
+        )
+    };
+    let maintenance_decision = routing::maintenance::apply_after_eligibility(
+        has_straight_through_routing,
+        final_list_source,
+        final_connectors,
+        load_inputs,
+    );
+    maintenance_decision.log(
+        business_profile.get_id(),
+        &payment_data.get_payment_attempt().payment_id,
+    );
+    // IR_39 when the scope applies and nothing remains; no connector call is planned.
+    let final_connectors = maintenance_decision.into_connectors()?;
 
     core_routing::log_connectors("eligibility", &final_connectors);
 
