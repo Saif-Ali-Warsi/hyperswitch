@@ -23,8 +23,8 @@ env:
   # Debug info is not needed here and roughly doubles the size of `target/`.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  # The router's default features already include both; listed so the intent is explicit.
-  ROUTER_FEATURES: v1,dummy_connector
+  # v1 and dummy_connector are already router defaults; listed so the intent is explicit.
+  ROUTER_FEATURES: v1,dummy_connector,email
 
 jobs:
   formatting:
