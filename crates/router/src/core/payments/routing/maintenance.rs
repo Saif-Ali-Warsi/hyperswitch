@@ -6,9 +6,13 @@
 
 use std::collections::HashMap;
 
-use api_models::{enums::RoutableConnectors, routing::RoutableConnectorChoice};
+use api_models::{
+    enums::{PaymentMethodType, RoutableConnectors},
+    routing::RoutableConnectorChoice,
+};
 use common_utils::{id_type, pii};
-use error_stack::report;
+use error_stack::{report, ResultExt};
+use hyperswitch_domain_models::routing::PaymentRoutingInfo;
 use hyperswitch_masking::PeekInterface;
 use time::PrimitiveDateTime;
 
@@ -19,6 +23,7 @@ use crate::{
     },
     logger,
     types::domain,
+    utils::ValueExt,
     SessionState,
 };
 
@@ -119,7 +124,10 @@ pub fn validate_scheduled_maintenance_metadata(
 }
 
 /// One active account's id and metadata, as read from the account record.
-pub type AccountMetadata<'a> = (id_type::MerchantConnectorAccountId, Option<&'a serde_json::Value>);
+pub type AccountMetadata<'a> = (
+    id_type::MerchantConnectorAccountId,
+    Option<&'a serde_json::Value>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccountWindow {
@@ -176,9 +184,7 @@ impl MaintenanceSkipReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ScheduledMaintenance => "scheduled_maintenance",
-            Self::MerchantConnectorAccountsUnavailable => {
-                "merchant_connector_accounts_unavailable"
-            }
+            Self::MerchantConnectorAccountsUnavailable => "merchant_connector_accounts_unavailable",
             Self::MissingMerchantConnectorId => "missing_merchant_connector_id",
             Self::MerchantConnectorAccountNotActive => "merchant_connector_account_not_active",
             Self::InvalidScheduledMaintenance => "invalid_scheduled_maintenance",
@@ -240,14 +246,20 @@ fn classify_candidate(
     now: PrimitiveDateTime,
 ) -> Option<(MaintenanceSkipReason, Option<ScheduledMaintenanceWindow>)> {
     let Some(accounts) = accounts else {
-        return Some((MaintenanceSkipReason::MerchantConnectorAccountsUnavailable, None));
+        return Some((
+            MaintenanceSkipReason::MerchantConnectorAccountsUnavailable,
+            None,
+        ));
     };
     let Some(merchant_connector_id) = choice.merchant_connector_id.as_ref() else {
         return Some((MaintenanceSkipReason::MissingMerchantConnectorId, None));
     };
 
     match accounts.windows.get(merchant_connector_id) {
-        None => Some((MaintenanceSkipReason::MerchantConnectorAccountNotActive, None)),
+        None => Some((
+            MaintenanceSkipReason::MerchantConnectorAccountNotActive,
+            None,
+        )),
         Some(AccountWindow::Invalid) => {
             Some((MaintenanceSkipReason::InvalidScheduledMaintenance, None))
         }
@@ -357,13 +369,40 @@ pub enum ConnectorChoiceKind {
 
 /// What the attempt's stored routing info says, reduced to what the scope check needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoredRouting {
-    /// The stored routing info could not be parsed.
-    Unreadable,
-    Readable {
-        has_straight_through_algorithm: bool,
-        has_pre_routing_result: bool,
-    },
+pub struct StoredRouting {
+    pub has_straight_through_algorithm: bool,
+    pub has_pre_routing_result: bool,
+}
+
+impl StoredRouting {
+    /// Reads the attempt's stored routing info. Unreadable info fails with the same internal
+    /// error as `perform_routing_for_connector_selection`, so no connector is called.
+    pub fn from_attempt(
+        straight_through_algorithm: Option<serde_json::Value>,
+        payment_method_type: Option<PaymentMethodType>,
+    ) -> RouterResult<Self> {
+        let routing_info = straight_through_algorithm
+            .map(|value| value.parse_value::<PaymentRoutingInfo>("PaymentRoutingInfo"))
+            .transpose()
+            .change_context(errors::ApiErrorResponse::InternalServerError)
+            .attach_printable(
+                "Invalid straight through algorithm format found in payment attempt",
+            )?;
+
+        let has_straight_through_algorithm = routing_info
+            .as_ref()
+            .is_some_and(|routing_info| routing_info.algorithm.is_some());
+        let has_pre_routing_result = routing_info
+            .as_ref()
+            .and_then(|routing_info| routing_info.pre_routing_results.as_ref())
+            .zip(payment_method_type)
+            .is_some_and(|(results, method_type)| results.contains_key(&method_type));
+
+        Ok(Self {
+            has_straight_through_algorithm,
+            has_pre_routing_result,
+        })
+    }
 }
 
 /// Inputs to the scope check for the direct fallback in `choose_connector`. That fallback
@@ -379,19 +418,11 @@ pub struct DirectFallbackContext {
 
 impl DirectFallbackContext {
     pub fn scope(&self) -> MaintenanceScope {
-        let (has_stored_straight_through, has_pre_routing_result) = match self.stored_routing {
-            // Unreadable routing info counts as straight-through, so the list stays unchanged.
-            StoredRouting::Unreadable => (true, false),
-            StoredRouting::Readable {
-                has_straight_through_algorithm,
-                has_pre_routing_result,
-            } => (has_straight_through_algorithm, has_pre_routing_result),
-        };
         let is_fresh = self.will_call_connector
             && !self.attempt_has_connector
             && !self.has_mandate_connector
-            && !has_pre_routing_result;
-        let has_straight_through_routing = has_stored_straight_through
+            && !self.stored_routing.has_pre_routing_result;
+        let has_straight_through_routing = self.stored_routing.has_straight_through_algorithm
             || self.connector_choice == ConnectorChoiceKind::StraightThrough;
         let final_list_source = match self.connector_choice {
             ConnectorChoiceKind::SessionMultiple => FinalListSource::WithoutEligibility,

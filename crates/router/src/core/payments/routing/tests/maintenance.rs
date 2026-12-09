@@ -5,7 +5,10 @@
 //! `choose_connector` call, so they fail if either path stops filtering or stops returning
 //! `IR_39` for an emptied default-route list.
 
-use api_models::routing::{RoutableChoiceKind, RoutableConnectorChoice};
+use api_models::{
+    enums::PaymentMethodType,
+    routing::{RoutableChoiceKind, RoutableConnectorChoice},
+};
 use common_utils::id_type;
 use euclid::enums::RoutableConnectors;
 use serde_json::json;
@@ -122,11 +125,16 @@ fn decide_connector_after_eligibility(
     let merged = merge_route_survivors_with_default_tail(route_survivors, default_tail);
     let source =
         FinalListSource::from_eligibility(routed_by_default_order, merged.route_survivor_count);
-    apply_after_eligibility(has_straight_through_routing, source, merged.connectors, load_inputs)
+    apply_after_eligibility(
+        has_straight_through_routing,
+        source,
+        merged.connectors,
+        load_inputs,
+    )
 }
 
 fn readable(has_straight_through_algorithm: bool, has_pre_routing_result: bool) -> StoredRouting {
-    StoredRouting::Readable {
+    StoredRouting {
         has_straight_through_algorithm,
         has_pre_routing_result,
     }
@@ -177,7 +185,10 @@ fn exact_window_start_skips_account_and_keeps_order() {
         skip_reasons(&outcome.skipped),
         vec![(PHONYPAY, MaintenanceSkipReason::ScheduledMaintenance)]
     );
-    assert_eq!(MaintenanceSkipReason::ScheduledMaintenance.as_str(), "scheduled_maintenance");
+    assert_eq!(
+        MaintenanceSkipReason::ScheduledMaintenance.as_str(),
+        "scheduled_maintenance"
+    );
 }
 
 #[test]
@@ -208,13 +219,10 @@ fn both_accounts_in_maintenance_leaves_no_connector() {
 
 #[test]
 fn decide_connector_default_route_skips_maintenance_and_keeps_order() {
-    let decision = decide_connector_after_eligibility(
-        default_order(),
-        default_order(),
-        true,
-        false,
-        || phonypay_in_maintenance(None, datetime!(2026-12-10 02:00:00)),
-    );
+    let decision =
+        decide_connector_after_eligibility(default_order(), default_order(), true, false, || {
+            phonypay_in_maintenance(None, datetime!(2026-12-10 02:00:00))
+        });
 
     assert_eq!(decision.scope, MaintenanceScope::Applies);
     assert_eq!(decision.now, Some(datetime!(2026-12-10 02:00:00)));
@@ -222,20 +230,20 @@ fn decide_connector_default_route_skips_maintenance_and_keeps_order() {
         skip_reasons(&decision.skipped),
         vec![(PHONYPAY, MaintenanceSkipReason::ScheduledMaintenance)]
     );
-    assert_eq!(decision.into_connectors().expect("FauxPay remains"), vec![fauxpay()]);
+    assert_eq!(
+        decision.into_connectors().expect("FauxPay remains"),
+        vec![fauxpay()]
+    );
 }
 
 #[test]
 fn decide_connector_rule_without_survivors_falls_back_to_defaults_and_skips_maintenance() {
     // The rule chose FauxPay and eligibility rejected it in both parts, so the profile
     // defaults took over with only PhonyPay, which is in maintenance.
-    let decision = decide_connector_after_eligibility(
-        Vec::new(),
-        vec![phonypay()],
-        false,
-        false,
-        || phonypay_in_maintenance(None, datetime!(2026-12-10 03:00:00)),
-    );
+    let decision =
+        decide_connector_after_eligibility(Vec::new(), vec![phonypay()], false, false, || {
+            phonypay_in_maintenance(None, datetime!(2026-12-10 03:00:00))
+        });
     assert_eq!(
         skip_reasons(&decision.skipped),
         vec![(PHONYPAY, MaintenanceSkipReason::ScheduledMaintenance)]
@@ -243,15 +251,15 @@ fn decide_connector_rule_without_survivors_falls_back_to_defaults_and_skips_main
     assert_ir_39_without_connectors(decision);
 
     // When FauxPay is eligible in the default tail, PhonyPay is skipped and FauxPay is used.
-    let decision = decide_connector_after_eligibility(
-        Vec::new(),
-        default_order(),
-        false,
-        false,
-        || phonypay_in_maintenance(None, datetime!(2026-12-10 03:00:00)),
-    );
+    let decision =
+        decide_connector_after_eligibility(Vec::new(), default_order(), false, false, || {
+            phonypay_in_maintenance(None, datetime!(2026-12-10 03:00:00))
+        });
     assert_eq!(decision.scope, MaintenanceScope::Applies);
-    assert_eq!(decision.into_connectors().expect("FauxPay remains"), vec![fauxpay()]);
+    assert_eq!(
+        decision.into_connectors().expect("FauxPay remains"),
+        vec![fauxpay()]
+    );
 }
 
 #[test]
@@ -264,11 +272,16 @@ fn decide_connector_surviving_rule_keeps_original_order_and_is_not_filtered() {
         false,
         inputs_must_not_load,
     );
-    assert_eq!(decision.scope, MaintenanceScope::NotApplicable(ScopeExclusion::RuleSurvivors));
+    assert_eq!(
+        decision.scope,
+        MaintenanceScope::NotApplicable(ScopeExclusion::RuleSurvivors)
+    );
     assert!(decision.skipped.is_empty());
     assert_eq!(decision.now, None);
     assert_eq!(
-        decision.into_connectors().expect("rule list is returned unchanged"),
+        decision
+            .into_connectors()
+            .expect("rule list is returned unchanged"),
         vec![fauxpay(), phonypay()]
     );
 
@@ -281,7 +294,9 @@ fn decide_connector_surviving_rule_keeps_original_order_and_is_not_filtered() {
         inputs_must_not_load,
     );
     assert_eq!(
-        decision.into_connectors().expect("rule list is returned unchanged"),
+        decision
+            .into_connectors()
+            .expect("rule list is returned unchanged"),
         vec![fauxpay(), phonypay()]
     );
 }
@@ -302,7 +317,10 @@ fn straight_through_is_never_filtered_even_after_falling_back_to_defaults() {
             MaintenanceScope::NotApplicable(ScopeExclusion::StraightThrough),
             "{source:?}"
         );
-        assert_eq!(decision.into_connectors().expect("list is unchanged"), default_order());
+        assert_eq!(
+            decision.into_connectors().expect("list is unchanged"),
+            default_order()
+        );
     }
 }
 
@@ -311,13 +329,10 @@ fn phonypay_only_allowlist_in_maintenance_returns_ir_39_on_both_paths() {
     let allowed = || Some(vec![PHONYPAY]);
 
     // decide_connector: FauxPay is in the default order but is not substituted.
-    let decision = decide_connector_after_eligibility(
-        default_order(),
-        default_order(),
-        true,
-        false,
-        || phonypay_in_maintenance(allowed(), datetime!(2026-12-10 03:00:00)),
-    );
+    let decision =
+        decide_connector_after_eligibility(default_order(), default_order(), true, false, || {
+            phonypay_in_maintenance(allowed(), datetime!(2026-12-10 03:00:00))
+        });
     assert_eq!(
         skip_reasons(&decision.skipped),
         vec![(PHONYPAY, MaintenanceSkipReason::ScheduledMaintenance)]
@@ -335,18 +350,21 @@ fn phonypay_only_allowlist_in_maintenance_returns_ir_39_on_both_paths() {
     assert_ir_39_without_connectors(decision);
 
     // After the window ends, PhonyPay is routed on both paths.
-    let decision = decide_connector_after_eligibility(
-        default_order(),
-        default_order(),
-        true,
-        false,
-        || phonypay_in_maintenance(allowed(), datetime!(2026-12-10 04:00:00)),
+    let decision =
+        decide_connector_after_eligibility(default_order(), default_order(), true, false, || {
+            phonypay_in_maintenance(allowed(), datetime!(2026-12-10 04:00:00))
+        });
+    assert_eq!(
+        decision.into_connectors().expect("PhonyPay remains"),
+        vec![phonypay()]
     );
-    assert_eq!(decision.into_connectors().expect("PhonyPay remains"), vec![phonypay()]);
     let decision = apply_direct_fallback(&fresh_direct_fallback(), default_order(), || {
         phonypay_in_maintenance(allowed(), datetime!(2026-12-10 04:00:00))
     });
-    assert_eq!(decision.into_connectors().expect("PhonyPay remains"), vec![phonypay()]);
+    assert_eq!(
+        decision.into_connectors().expect("PhonyPay remains"),
+        vec![phonypay()]
+    );
 }
 
 #[test]
@@ -355,7 +373,10 @@ fn direct_fallback_filters_only_fresh_default_route_payments() {
         phonypay_in_maintenance(None, datetime!(2026-12-10 02:00:00))
     });
     assert_eq!(decision.scope, MaintenanceScope::Applies);
-    assert_eq!(decision.into_connectors().expect("FauxPay remains"), vec![fauxpay()]);
+    assert_eq!(
+        decision.into_connectors().expect("FauxPay remains"),
+        vec![fauxpay()]
+    );
 
     let out_of_scope = [
         (
@@ -368,13 +389,6 @@ fn direct_fallback_filters_only_fresh_default_route_payments() {
         (
             DirectFallbackContext {
                 stored_routing: readable(true, false),
-                ..fresh_direct_fallback()
-            },
-            ScopeExclusion::StraightThrough,
-        ),
-        (
-            DirectFallbackContext {
-                stored_routing: StoredRouting::Unreadable,
                 ..fresh_direct_fallback()
             },
             ScopeExclusion::StraightThrough,
@@ -417,16 +431,60 @@ fn direct_fallback_filters_only_fresh_default_route_payments() {
     ];
     for (context, exclusion) in out_of_scope {
         let decision = apply_direct_fallback(&context, default_order(), inputs_must_not_load);
-        assert_eq!(decision.scope, MaintenanceScope::NotApplicable(exclusion), "{context:?}");
-        assert_eq!(decision.into_connectors().expect("list is unchanged"), default_order());
+        assert_eq!(
+            decision.scope,
+            MaintenanceScope::NotApplicable(exclusion),
+            "{context:?}"
+        );
+        assert_eq!(
+            decision.into_connectors().expect("list is unchanged"),
+            default_order()
+        );
     }
+}
+
+#[test]
+fn direct_fallback_rejects_unreadable_stored_routing_before_any_connector_call() {
+    // The fallback reads stored routing info first; maintenance and the connector call follow
+    // only if that succeeds. Unreadable info must stop it with the normal path's error.
+    let stored_routing = StoredRouting::from_attempt(Some(json!("not routing info")), None);
+    let result = stored_routing.map(|stored_routing| {
+        let context = DirectFallbackContext {
+            stored_routing,
+            ..fresh_direct_fallback()
+        };
+        apply_direct_fallback(&context, default_order(), || {
+            panic!("unreadable routing info must stop the fallback before maintenance")
+        })
+    });
+
+    let error = result.expect_err("unreadable stored routing info must fail");
+    assert!(matches!(
+        error.current_context(),
+        ApiErrorResponse::InternalServerError
+    ));
+    assert_eq!(error.current_context().error_code(), "HE_00");
+
+    // Readable info with no straight-through algorithm or pre-routing result stays in scope.
+    let stored_routing = StoredRouting::from_attempt(
+        Some(json!({ "algorithm": null, "pre_routing_results": null })),
+        Some(PaymentMethodType::Credit),
+    )
+    .expect("readable stored routing info");
+    assert_eq!(stored_routing, readable(false, false));
 }
 
 #[test]
 fn unavailable_account_data_fails_closed_on_both_paths() {
     let expected = [
-        (PHONYPAY, MaintenanceSkipReason::MerchantConnectorAccountsUnavailable),
-        (FAUXPAY, MaintenanceSkipReason::MerchantConnectorAccountsUnavailable),
+        (
+            PHONYPAY,
+            MaintenanceSkipReason::MerchantConnectorAccountsUnavailable,
+        ),
+        (
+            FAUXPAY,
+            MaintenanceSkipReason::MerchantConnectorAccountsUnavailable,
+        ),
     ];
 
     let decision = apply_after_eligibility(
@@ -438,8 +496,11 @@ fn unavailable_account_data_fails_closed_on_both_paths() {
     assert_eq!(skip_reasons(&decision.skipped), expected);
     assert_ir_39_without_connectors(decision);
 
-    let decision =
-        apply_direct_fallback(&fresh_direct_fallback(), default_order(), accounts_unavailable);
+    let decision = apply_direct_fallback(
+        &fresh_direct_fallback(),
+        default_order(),
+        accounts_unavailable,
+    );
     assert_eq!(skip_reasons(&decision.skipped), expected);
     assert_ir_39_without_connectors(decision);
 }

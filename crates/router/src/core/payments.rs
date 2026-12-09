@@ -12211,8 +12211,9 @@ where
             // default-route payment still gets the allowlist and maintenance filter.
             let will_call_connector =
                 should_call_connector(operation, payment_data, call_connector_action);
+            // Unreadable stored routing info fails here, before any connector call is planned.
             let context =
-                direct_fallback_context(&connector_choice, payment_data, will_call_connector);
+                direct_fallback_context(&connector_choice, payment_data, will_call_connector)?;
             let active_accounts = if context.scope() == MaintenanceScope::Applies {
                 routing::get_active_merchant_connector_accounts(
                     state,
@@ -12259,42 +12260,25 @@ where
     Ok((connector, wallet_session_override))
 }
 
-/// Reads what the direct fallback's maintenance scope check needs from the attempt.
+/// Reads what the direct fallback's maintenance scope check needs from the attempt. Fails like
+/// the normal routing path when the stored routing info cannot be parsed.
 #[cfg(feature = "v1")]
 fn direct_fallback_context<F, D>(
     connector_choice: &api::ConnectorChoice,
     payment_data: &D,
     will_call_connector: bool,
-) -> DirectFallbackContext
+) -> RouterResult<DirectFallbackContext>
 where
     F: Send + Clone,
     D: OperationSessionGetters<F>,
 {
     let payment_attempt = payment_data.get_payment_attempt();
-    let stored_routing_info = payment_attempt
-        .straight_through_algorithm
-        .clone()
-        .map(|value| value.parse_value::<storage::PaymentRoutingInfo>("PaymentRoutingInfo"))
-        .transpose();
-    let stored_routing = match stored_routing_info {
-        Ok(routing_info) => {
-            let has_straight_through_algorithm = routing_info
-                .as_ref()
-                .is_some_and(|routing_info| routing_info.algorithm.is_some());
-            let has_pre_routing_result = routing_info
-                .as_ref()
-                .and_then(|routing_info| routing_info.pre_routing_results.as_ref())
-                .zip(payment_attempt.payment_method_type)
-                .is_some_and(|(results, method_type)| results.contains_key(&method_type));
-            StoredRouting::Readable {
-                has_straight_through_algorithm,
-                has_pre_routing_result,
-            }
-        }
-        Err(_) => StoredRouting::Unreadable,
-    };
+    let stored_routing = StoredRouting::from_attempt(
+        payment_attempt.straight_through_algorithm.clone(),
+        payment_attempt.payment_method_type,
+    )?;
 
-    DirectFallbackContext {
+    Ok(DirectFallbackContext {
         connector_choice: match connector_choice {
             api::ConnectorChoice::Decide => ConnectorChoiceKind::Decide,
             api::ConnectorChoice::StraightThrough(_) => ConnectorChoiceKind::StraightThrough,
@@ -12304,7 +12288,7 @@ where
         attempt_has_connector: payment_attempt.connector.is_some(),
         has_mandate_connector: payment_data.get_mandate_connector().is_some(),
         stored_routing,
-    }
+    })
 }
 
 async fn get_eligible_connector_for_proxy<T: core_routing::GetRoutableConnectorsForChoice, F, D>(
@@ -13024,25 +13008,23 @@ where
     let (final_connectors, final_list_source) = match active_mca_ids {
         Some(ids_result) if requires_eligibility => {
             let eligibility_result = match ids_result {
-                Ok(ids) => {
-                    routing::perform_eligibility_analysis_with_fallback_outcome(
-                        &state,
-                        processor.get_key_store(),
-                        connectors.clone(),
-                        &txn,
-                        eligible_connectors.cloned(),
-                        business_profile,
-                        Some(&ids),
-                    )
-                    .await
-                    .map(|outcome| {
-                        let source = FinalListSource::from_eligibility(
-                            routed_by_default_order,
-                            outcome.route_survivor_count,
-                        );
-                        (outcome.connectors, source)
-                    })
-                }
+                Ok(ids) => routing::perform_eligibility_analysis_with_fallback_outcome(
+                    &state,
+                    processor.get_key_store(),
+                    connectors.clone(),
+                    &txn,
+                    eligible_connectors.cloned(),
+                    business_profile,
+                    Some(&ids),
+                )
+                .await
+                .map(|outcome| {
+                    let source = FinalListSource::from_eligibility(
+                        routed_by_default_order,
+                        outcome.route_survivor_count,
+                    );
+                    (outcome.connectors, source)
+                }),
                 Err(error) => {
                     let fallback = routing::get_eligibility_fallback_config(
                         &state,

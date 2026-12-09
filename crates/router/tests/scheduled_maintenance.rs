@@ -201,7 +201,10 @@ where
 
     let (start, end) = phonypay_window;
     let accounts = [
-        (PHONYPAY, json!({ "scheduled_maintenance": { "start": start, "end": end } })),
+        (
+            PHONYPAY,
+            json!({ "scheduled_maintenance": { "start": start, "end": end } }),
+        ),
         (FAUXPAY, json!({})),
     ];
     // Created in this order, so the profile default order is PhonyPay then FauxPay.
