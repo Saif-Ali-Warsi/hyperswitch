@@ -1,0 +1,128 @@
+name: Scheduled maintenance
+
+# Builds and tests the scheduled maintenance routing change on GitHub-hosted runners.
+# CI-pr only runs on pull requests, on self-hosted runners this fork does not have.
+on:
+  push:
+    branches:
+      - feature/scheduled-maintenance
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  RUST_BACKTRACE: short
+  # Debug info is not needed here and roughly doubles the size of `target/`.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  # The router's default features already include both; listed so the intent is explicit.
+  ROUTER_FEATURES: v1,dummy_connector
+
+jobs:
+  formatting:
+    name: Check formatting
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rustfmt
+
+      - name: Check formatting
+        shell: bash
+        run: cargo +nightly fmt --all --check
+
+  maintenance:
+    name: Scheduled maintenance (v1, dummy_connector)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    env:
+      # Integration tests run from `crates/router`, so the superposition fallback needs an
+      # absolute path.
+      ROUTER__SUPERPOSITION__BACKUP_FILE_PATH: ${{ github.workspace }}/config/superposition_seed.toml
+
+    # `StorageImpl::Mock` still needs Redis.
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install mold linker
+        uses: rui314/setup-mold@v1
+        with:
+          make-default: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Install Protoc
+        uses: arduino/setup-protoc@v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Fails on any compile error, and on any clippy warning in the files this change touches.
+      # Warnings elsewhere are left to CI-pr, which lints a different feature set.
+      - name: Run clippy on the router
+        shell: bash
+        run: |
+          cargo clippy --package router --all-targets --features "${ROUTER_FEATURES}" \
+            --message-format=short 2>&1 | tee clippy.log
+          changed='^crates/router/(src/core/(admin|payments)\.rs|src/core/payments/routing(\.rs|/maintenance\.rs|/tests\.rs|/tests/maintenance\.rs)|tests/scheduled_maintenance\.rs):[0-9]+:[0-9]+: (warning|error)'
+          if grep -E "${changed}" clippy.log; then
+            echo "::error::clippy reported problems in the scheduled maintenance files"
+            exit 1
+          fi
+
+      - name: List the maintenance unit tests
+        shell: bash
+        run: |
+          cargo test --package router --lib --features "${ROUTER_FEATURES}" \
+            -- core::payments::routing::tests::maintenance --list
+
+      - name: Run the maintenance unit tests
+        shell: bash
+        run: |
+          cargo test --package router --lib --features "${ROUTER_FEATURES}" \
+            -- core::payments::routing::tests::maintenance
+
+      - name: Run the payments API regression test
+        shell: bash
+        run: |
+          cargo test --package router --features "${ROUTER_FEATURES}" \
+            --test scheduled_maintenance
