@@ -196,8 +196,12 @@ where
         .append_header(admin_header())
         .set_json(json!({ "name": "maintenance", "expiration": "2069-09-23T01:02:03.000Z" }))
         .to_request();
-    let (status, api_key) = call(app, request).await;
-    assert_eq!(status, StatusCode::OK, "{api_key}");
+    let (status, created_key) = call(app, request).await;
+    assert_eq!(status, StatusCode::OK, "{created_key}");
+    let api_key = created_key["api_key"]
+        .as_str()
+        .expect("merchant api key")
+        .to_owned();
 
     let (start, end) = phonypay_window;
     let accounts = [
@@ -211,17 +215,14 @@ where
     for (connector, metadata) in accounts {
         let request = TestRequest::post()
             .uri(&format!("/account/{merchant_id}/connectors"))
-            .append_header(admin_header())
+            .append_header(("api-key", api_key.as_str()))
             .set_json(connector_account(connector, &profile_id, metadata))
             .to_request();
         let (status, account) = call(app, request).await;
         assert_eq!(status, StatusCode::OK, "{account}");
     }
 
-    api_key["api_key"]
-        .as_str()
-        .expect("merchant api key")
-        .to_owned()
+    api_key
 }
 
 /// Confirms a card payment that allows only PhonyPay.
